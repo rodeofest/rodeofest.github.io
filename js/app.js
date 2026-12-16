@@ -1093,6 +1093,7 @@ function renderCompanyDetail(companyId) {
   `;
 
   $('#companyDetailCreateWrap').innerHTML = (c.isSalesCompany || c.isPurchaseCompany) ? `
+    <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:flex-start;">
     <div class="settings-menu">
       <button class="btn btn-primary" id="companyCreateBtn" type="button">+ Create</button>
       <div class="settings-dropdown" id="companyCreateDropdown">
@@ -1104,13 +1105,15 @@ function renderCompanyDetail(companyId) {
         <button type="button" data-create-doc="complexQuotation">Complex Quotation</button>` : ''}
         ${c.isPurchaseCompany ? `<button type="button" data-create-doc="purchase">Purchase</button>` : ''}
       </div>
+    </div>
+    ${c.isSalesCompany ? `<button class="btn btn-secondary" type="button" data-send-ledger="${c.id}">Send Ledger</button>` : ''}
     </div>` : '';
 
   const sections = [];
   if (c.isSalesCompany) {
     sections.push(companyHistorySectionHtml('Sales History',
       buildCompanyInvoiceRows(companyId).map(companyDetailInvoiceRow).join(''),
-      ['Invoice No', 'Date', 'Subtotal', 'GST', 'Total', 'Status', 'Actions'], 'No invoices yet.'));
+      ['Invoice No', 'Date', 'Subtotal', 'GST', 'Total', 'Pending', 'Status', 'Actions'], 'No invoices yet.'));
     sections.push(companyHistorySectionHtml('Quote History',
       Store.getQuotations().filter(q => q.companyId === companyId && !q.isAMC && !q.isComplex)
         .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))
@@ -4545,6 +4548,7 @@ function companyDetailInvoiceRow(inv) {
       <td>${fmt(inv.subtotal)}</td>
       <td>${fmt((Number(inv.cgst) || 0) + (Number(inv.sgst) || 0) + (Number(inv.igst) || 0))}</td>
       <td>${fmt(inv.total)}</td>
+      <td>${invoicePendingCellHtml(inv)}</td>
       <td>${paymentStatusBadge(inv)}</td>
       <td>${invoiceActionsCellHtml(inv)}</td>
     </tr>`;
@@ -5025,6 +5029,18 @@ function populateExpenseCategoryOptions(selectedValue) {
 ===================================================================== */
 let expandedPaymentCompanies = new Set();
 
+/* "Pending" for an invoice is whatever invoiceBalance() says is still owed —
+   NOT just a partial payment's 'pending' shortfall. An invoice with no payment
+   recorded at all is entirely pending, which the old shortfall-only logic
+   showed as "-", disagreeing with Outstanding/Summary (both use invoiceBalance). */
+function invoicePendingAmount(inv) {
+  return Math.max(invoiceBalance(inv), 0);
+}
+function invoicePendingCellHtml(inv) {
+  const p = invoicePendingAmount(inv);
+  return p > 0.009 ? fmt(p) : '-';
+}
+
 function paymentInvoiceRow(inv) {
   const pay = inv.payment || {};
   return `
@@ -5034,7 +5050,7 @@ function paymentInvoiceRow(inv) {
       <td>${fmt((Number(inv.cgst) || 0) + (Number(inv.sgst) || 0) + (Number(inv.igst) || 0))}</td>
       <td>${fmt(inv.total)}</td>
       <td>${pay.received ? fmt(pay.amountReceived) : '-'}</td>
-      <td>${pay.received && pay.shortfallType === 'pending' && pay.shortfallAmount > 0.009 ? fmt(pay.shortfallAmount) : '-'}</td>
+      <td>${invoicePendingCellHtml(inv)}</td>
       <td>${pay.received && pay.shortfallType === 'tds' && pay.shortfallAmount > 0.009 ? fmt(pay.shortfallAmount) : '-'}</td>
       <td>${pay.received ? fmtDateShort(pay.paymentDate) : '-'}</td>
       <td>${expectedPaymentDate(inv)}</td>
@@ -5059,7 +5075,7 @@ function renderPayments() {
       return Object.assign({}, inv, {
         _gst: (Number(inv.cgst) || 0) + (Number(inv.sgst) || 0) + (Number(inv.igst) || 0),
         _amountReceived: pay.received ? (Number(pay.amountReceived) || 0) : 0,
-        _pending: pay.received && pay.shortfallType === 'pending' ? (Number(pay.shortfallAmount) || 0) : 0,
+        _pending: invoicePendingAmount(inv),
         _tds: pay.received && pay.shortfallType === 'tds' ? (Number(pay.shortfallAmount) || 0) : 0,
         _paymentDate: pay.received ? pay.paymentDate : '',
         _status: paymentStatusText(inv),
@@ -5924,6 +5940,212 @@ function renderPendingPaymentsChart() {
     .map(r => ({ name: r.company.name, value: Math.round(r.owed * 100) / 100 }));
   pendingPaymentsChartInstance = renderPieChart('#pendingPaymentsChartCanvas', '#pendingPaymentsChartEmpty', pendingPaymentsChartInstance, slices);
 }
+
+/* =====================================================================
+   SEND LEDGER (Company 360, sales companies)
+   A real account ledger per company per financial year, built from the
+   company's real (non-Proforma) invoices: each invoice is a debit on its
+   date; a recorded payment is a credit on its payment date, and a TDS
+   shortfall is a second credit (a 'pending' shortfall isn't an entry — it
+   just stays in the balance). Opening balance = everything dated before
+   the FY start, so unpaid invoices from earlier years carry forward.
+   Read-only: nothing here writes to Store.
+===================================================================== */
+let ledgerCtx = null; // { company, fy, ledger, html }
+
+function ledgerFyRange(fy) {
+  const y = parseInt(fy, 10);
+  return { start: `${y}-04-01`, end: `${y + 1}-03-31` };
+}
+
+function computeCompanyLedger(companyId, fy) {
+  const { start, end } = ledgerFyRange(fy);
+  const events = [];
+  realInvoices().filter(i => i.companyId === companyId).forEach(inv => {
+    events.push({ date: inv.date, order: 0, description: `Invoice ${inv.invoiceNo}`, ref: inv.invoiceNo, debit: Number(inv.total) || 0, credit: 0 });
+    const pay = inv.payment;
+    if (pay && pay.received) {
+      const pdate = pay.paymentDate || inv.date;
+      const rec = Number(pay.amountReceived) || 0;
+      if (rec > 0.009) events.push({ date: pdate, order: 1, description: `Payment received against ${inv.invoiceNo}`, ref: inv.invoiceNo, debit: 0, credit: rec });
+      const tds = pay.shortfallType === 'tds' ? Number(pay.shortfallAmount) || 0 : 0;
+      if (tds > 0.009) events.push({ date: pdate, order: 2, description: `TDS deducted against ${inv.invoiceNo}`, ref: inv.invoiceNo, debit: 0, credit: tds });
+    }
+  });
+  events.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : a.order - b.order));
+  const opening = events.filter(e => e.date < start).reduce((s, e) => s + e.debit - e.credit, 0);
+  let balance = opening;
+  let totalBilled = 0, totalReceived = 0;
+  const entries = events.filter(e => e.date >= start && e.date <= end).map(e => {
+    balance += e.debit - e.credit;
+    totalBilled += e.debit;
+    totalReceived += e.credit;
+    return Object.assign({}, e, { balance });
+  });
+  return { fy, start, end, opening, entries, totalBilled, totalReceived, closing: balance, asOf: todayISO() };
+}
+
+function ledgerBalanceText(n) {
+  const v = round2(n);
+  return v < 0 ? `${fmt(-v)} Cr` : fmt(v);
+}
+
+function ledgerExportRows(ledger) {
+  const rows = [{ Date: '', Particulars: 'Opening Balance', Reference: '', Debit: '', Credit: '', Balance: round2(ledger.opening) }];
+  ledger.entries.forEach(e => rows.push({
+    Date: e.date, Particulars: e.description, Reference: e.ref,
+    Debit: e.debit ? round2(e.debit) : '', Credit: e.credit ? round2(e.credit) : '', Balance: round2(e.balance),
+  }));
+  rows.push({ Date: '', Particulars: 'Closing Balance (Pending Dues)', Reference: '', Debit: round2(ledger.totalBilled), Credit: round2(ledger.totalReceived), Balance: round2(ledger.closing) });
+  return rows;
+}
+
+function ledgerPlainText(ledger, company) {
+  const lines = [`Account Ledger of ${company.name} — FY ${ledger.fy}`, `Opening balance: ${ledgerBalanceText(ledger.opening)}`];
+  ledger.entries.forEach(e => lines.push(`${fmtDateShort(e.date)}  ${e.description}  Dr ${e.debit ? fmt(e.debit) : '-'}  Cr ${e.credit ? fmt(e.credit) : '-'}  Bal ${ledgerBalanceText(e.balance)}`));
+  lines.push(`Total billed: ${fmt(ledger.totalBilled)}`, `Total received (incl. TDS): ${fmt(ledger.totalReceived)}`, `Closing balance (pending dues): ${ledgerBalanceText(ledger.closing)}`);
+  return lines.join('\n');
+}
+
+/* Inline-styled on purpose (no CSS classes): the very same markup is shown in
+   the modal AND written to the clipboard as rich text, so it has to carry its
+   own styling to paste correctly into an email client. */
+function buildLedgerHtml(ledger, company, profile) {
+  const th = 'padding:9px 10px; background:#28375a; color:#ffffff; font-size:12px; text-align:right; border:1px solid #28375a;';
+  const td = 'padding:8px 10px; font-size:12.5px; text-align:right; border:1px solid #e3e7f1; color:#1d2433;';
+  const box = (label, value, strong) => `<td style="padding:12px 14px; border:1px solid ${strong ? '#e8a5a0' : '#e3e7f1'}; background:${strong ? '#fdecea' : '#f6f8fd'}; text-align:center; width:25%;">
+      <div style="font-size:11px; color:#6b7385; text-transform:uppercase; letter-spacing:.4px;">${label}</div>
+      <div style="font-size:16px; font-weight:700; color:${strong ? '#b3261e' : '#1d2433'}; margin-top:4px;">${value}</div></td>`;
+  const rowHtml = (cells, bg, bold) => `<tr style="background:${bg};${bold ? ' font-weight:700;' : ''}">${cells}</tr>`;
+  const body = [
+    rowHtml(`<td style="${td} text-align:left;">&nbsp;</td><td style="${td} text-align:left;">Opening Balance</td><td style="${td}">&nbsp;</td><td style="${td}">&nbsp;</td><td style="${td}">${ledgerBalanceText(ledger.opening)}</td>`, '#eef1f8', true),
+    ...ledger.entries.map((e, i) => rowHtml(
+      `<td style="${td} text-align:left; white-space:nowrap;">${fmtDateShort(e.date)}</td><td style="${td} text-align:left;">${escapeHtml(e.description)}</td><td style="${td}">${e.debit ? fmt(e.debit) : '-'}</td><td style="${td}">${e.credit ? fmt(e.credit) : '-'}</td><td style="${td}">${ledgerBalanceText(e.balance)}</td>`,
+      i % 2 ? '#f9fafd' : '#ffffff', false)),
+    rowHtml(`<td style="${td} text-align:left;">&nbsp;</td><td style="${td} text-align:left;">Closing Balance (Pending Dues)</td><td style="${td}">${fmt(ledger.totalBilled)}</td><td style="${td}">${fmt(ledger.totalReceived)}</td><td style="${td} color:#b3261e;">${ledgerBalanceText(ledger.closing)}</td>`, '#eef1f8', true),
+  ].join('');
+  return `<div style="font-family:Segoe UI, Arial, sans-serif; color:#1d2433; max-width:760px;">
+    <div style="border-bottom:3px solid #28375a; padding-bottom:10px; margin-bottom:14px;">
+      <div style="font-size:18px; font-weight:700; color:${sanitizeHexColor(profile.nameColor)};">${escapeHtml(profile.name || 'Your Business Name')}</div>
+      <div style="font-size:12px; color:#6b7385;">${escapeHtml(profile.address || '')}${profile.gstin ? ' &middot; GSTIN: ' + escapeHtml(profile.gstin) : ''}</div>
+    </div>
+    <div style="font-size:16px; font-weight:700; margin-bottom:2px;">Account Ledger &mdash; FY ${escapeHtml(ledger.fy)}</div>
+    <div style="font-size:12px; color:#6b7385; margin-bottom:12px;">${fmtDateShort(ledger.start)} to ${fmtDateShort(ledger.end)} &middot; Statement date ${fmtDateShort(ledger.asOf)}</div>
+    <div style="margin-bottom:14px; font-size:13px;"><strong>${escapeHtml(company.name)}</strong>${company.address ? '<br>' + escapeHtml(company.address) : ''}${company.gstin ? '<br>GSTIN: ' + escapeHtml(company.gstin) : ''}</div>
+    <table style="border-collapse:collapse; width:100%; margin-bottom:16px;"><tr>
+      ${box('Opening Balance', ledgerBalanceText(ledger.opening), false)}
+      ${box('Total Billed', fmt(ledger.totalBilled), false)}
+      ${box('Received (incl. TDS)', fmt(ledger.totalReceived), false)}
+      ${box('Pending Dues', ledgerBalanceText(ledger.closing), true)}
+    </tr></table>
+    <table style="border-collapse:collapse; width:100%;">
+      <tr><th style="${th} text-align:left;">Date</th><th style="${th} text-align:left;">Particulars</th><th style="${th}">Debit</th><th style="${th}">Credit</th><th style="${th}">Balance</th></tr>
+      ${body}
+    </table>
+    <div style="font-size:11px; color:#6b7385; margin-top:10px;">Debit = invoices raised; Credit = payments received and TDS deducted. Balance is the amount receivable.</div>
+  </div>`;
+}
+
+document.addEventListener('click', (e) => {
+  const btn = e.target.closest && e.target.closest('[data-send-ledger]');
+  if (!btn) return;
+  const companyId = btn.getAttribute('data-send-ledger');
+  const company = Store.getCompanies().find(c => c.id === companyId);
+  if (!company) return;
+  const fys = financialYearsFromDates(realInvoices().filter(i => i.companyId === companyId).map(i => i.date));
+  if (!fys.length) { toast('No sales invoices for this company yet'); return; }
+  ledgerCtx = { company };
+  $('#ledgerFyCompany').textContent = company.name;
+  $('#ledgerFySelect').innerHTML = fys.map(fy => `<option value="${escapeHtml(fy)}">${escapeHtml(fy)}</option>`).join('');
+  openModal('ledgerFySelectModal');
+});
+
+$('#ledgerViewBtn').addEventListener('click', () => {
+  if (!ledgerCtx) return;
+  const fy = $('#ledgerFySelect').value;
+  if (!fy) { toast('Select a financial year'); return; }
+  const company = ledgerCtx.company;
+  const ledger = computeCompanyLedger(company.id, fy);
+  const html = buildLedgerHtml(ledger, company, Store.getProfile());
+  ledgerCtx = { company, fy, ledger, html };
+  $('#ledgerModalTitle').textContent = `Account Ledger — ${company.name} — FY ${fy}`;
+  $('#ledgerPreviewContent').innerHTML = html;
+  $('#ledgerEmailBtn').style.display = Store.getEmailTemplates().enabled ? '' : 'none';
+  closeModal('ledgerFySelectModal');
+  openModal('ledgerModal');
+});
+
+function ledgerFileBase() {
+  return `Ledger-${ledgerCtx.company.name.replace(/[^\w]+/g, '_')}-${ledgerCtx.fy}`;
+}
+
+$('#ledgerExcelBtn').addEventListener('click', () => {
+  if (!ledgerCtx || !ledgerCtx.ledger) return;
+  downloadWorkbook([{ name: 'Ledger', rows: ledgerExportRows(ledgerCtx.ledger) }], `${ledgerFileBase()}.xlsx`);
+});
+
+$('#ledgerPdfBtn').addEventListener('click', () => {
+  if (!ledgerCtx || !ledgerCtx.ledger) return;
+  buildLedgerPdf(ledgerCtx.ledger, ledgerCtx.company, Store.getProfile()).save(`${ledgerFileBase()}.pdf`);
+});
+
+function copyElementAsRichText(el) {
+  try {
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+    const ok = document.execCommand('copy');
+    sel.removeAllRanges();
+    return ok;
+  } catch (err) {
+    return false;
+  }
+}
+
+/* Send Email: the ledger is copied to the clipboard as rich text (a mailto: link
+   can't carry formatted HTML or attachments), then the same two paths as
+   sendDocumentEmail — file-capable Web Share with the PDF, otherwise a blank
+   mailto compose window — with the fixed ledger subject. Recipient is left
+   blank, like every other email in this app. */
+$('#ledgerEmailBtn').addEventListener('click', withErrorToast(async () => {
+  if (!ledgerCtx || !ledgerCtx.ledger) return;
+  if (!Store.getEmailTemplates().enabled) return;
+  const { company, ledger, html } = ledgerCtx;
+  const subject = `Pending Dues/Account Ledger of ${company.name}`;
+  const text = ledgerPlainText(ledger, company);
+  let copied = false;
+  try {
+    if (navigator.clipboard && window.ClipboardItem) {
+      await navigator.clipboard.write([new ClipboardItem({
+        'text/html': new Blob([html], { type: 'text/html' }),
+        'text/plain': new Blob([text], { type: 'text/plain' }),
+      })]);
+      copied = true;
+    }
+  } catch (err) { /* fall through to the selection-based copy */ }
+  if (!copied) copied = copyElementAsRichText($('#ledgerPreviewContent'));
+  toast(copied ? 'Ledger copied — paste it into the email body' : 'Could not copy automatically — select the ledger and copy it manually');
+
+  const filename = `${ledgerFileBase()}.pdf`;
+  let file = null;
+  try { file = new File([buildLedgerPdf(ledger, company, Store.getProfile()).output('blob')], filename, { type: 'application/pdf' }); } catch (err) { file = null; }
+  const openMailto = () => {
+    const a = document.createElement('a');
+    a.href = `mailto:?subject=${encodeURIComponent(subject)}`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+  };
+  if (file && navigator.canShare && navigator.share && navigator.canShare({ files: [file] })) {
+    return navigator.share({ files: [file], title: subject, text }).catch((err) => {
+      if (err && err.name === 'AbortError') return;
+      openMailto();
+    });
+  }
+  openMailto();
+}));
 
 /* =====================================================================
    EXCEL EXPORT

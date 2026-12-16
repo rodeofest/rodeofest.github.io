@@ -1016,6 +1016,47 @@
   </div>
 </div>
 
+<!-- ===================== SEND LEDGER MODALS ===================== -->
+<div class="modal-overlay" id="ledgerFySelectModal">
+  <div class="modal">
+    <div class="modal-header">
+      <h3>Send Ledger</h3>
+      <button class="modal-close" data-close="ledgerFySelectModal">&times;</button>
+    </div>
+    <div class="modal-body">
+      <p style="margin-top:0;">Ledger for <strong id="ledgerFyCompany"></strong></p>
+      <div class="form-field">
+        <label for="ledgerFySelect">Financial Year</label>
+        <select id="ledgerFySelect"></select>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button class="btn btn-secondary" data-close="ledgerFySelectModal">Cancel</button>
+      <span class="spacer"></span>
+      <button class="btn btn-primary" id="ledgerViewBtn">View Ledger</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-overlay" id="ledgerModal">
+  <div class="modal modal-wide">
+    <div class="modal-header">
+      <h3 id="ledgerModalTitle">Account Ledger</h3>
+      <button class="modal-close" data-close="ledgerModal">&times;</button>
+    </div>
+    <div class="modal-body">
+      <div id="ledgerPreviewContent"></div>
+    </div>
+    <div class="modal-footer">
+      <button class="btn btn-secondary" data-close="ledgerModal">Close</button>
+      <span class="spacer"></span>
+      <button class="btn btn-secondary" id="ledgerExcelBtn">Download Excel</button>
+      <button class="btn btn-secondary" id="ledgerPdfBtn">Download PDF</button>
+      <button class="btn btn-primary" id="ledgerEmailBtn" style="display:none;">Send Email</button>
+    </div>
+  </div>
+</div>
+
 <!-- ===================== COMPLEX QUOTATION MODAL (two-step) ===================== -->
 <div class="modal-overlay" id="complexQuotationModal">
   <div class="modal modal-wide">

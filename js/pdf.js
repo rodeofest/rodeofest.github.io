@@ -647,6 +647,72 @@ function buildComplexQuotationPdf(quotation, company, profile) {
   return doc;
 }
 
+/* Account Ledger for one company and financial year (see computeCompanyLedger
+   in app.js, which supplies `ledger`). Same letterhead/repeat-header pattern
+   as the other builders; ledger.asOf is passed in so this stays a pure
+   function with no DOM/date lookups. */
+function buildLedgerPdf(ledger, company, profile) {
+  const { jsPDF } = window.jspdf;
+  const doc = new jsPDF();
+  const pageWidth = doc.internal.pageSize.getWidth();
+  const pageHeight = doc.internal.pageSize.getHeight();
+  const headerOpts = {
+    docTitle: 'ACCOUNT LEDGER',
+    docNo: ledger.fy,
+    docDate: ledger.asOf,
+    noLabel: 'Financial Year:',
+    dateLabel: 'Statement Date:',
+    toLabel: 'Account of:',
+  };
+  let y = drawHeader(doc, profile, company, headerOpts);
+  const repeatHeaderHeight = drawHeader(doc, profile, company, headerOpts, true, false);
+  const num = (n) => (Number(n) || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const bal = (n) => (n < -0.005 ? num(-n) + ' Cr' : num(n));
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(9);
+  doc.setTextColor(0);
+  doc.text(`Period: ${fmtDate(ledger.start)} to ${fmtDate(ledger.end)}`, PAGE_MARGIN, y);
+  y += 6;
+
+  const body = [['', 'Opening Balance', '', '', bal(ledger.opening)]];
+  ledger.entries.forEach(e => body.push([fmtDate(e.date), e.description, e.debit ? num(e.debit) : '-', e.credit ? num(e.credit) : '-', bal(e.balance)]));
+  body.push(['', 'Closing Balance (Pending Dues)', num(ledger.totalBilled), num(ledger.totalReceived), bal(ledger.closing)]);
+  const lastIdx = body.length - 1;
+
+  doc.autoTable({
+    startY: y,
+    head: [['Date', 'Particulars', 'Debit', 'Credit', 'Balance']],
+    body,
+    margin: { left: PAGE_MARGIN, right: PAGE_MARGIN, top: repeatHeaderHeight },
+    styles: { fontSize: 8, cellPadding: 2, overflow: 'linebreak' },
+    headStyles: { fillColor: [40, 55, 90] },
+    bodyStyles: { fontSize: 9, textColor: [0, 0, 0] },
+    columnStyles: { 0: { cellWidth: 24 }, 2: { halign: 'right' }, 3: { halign: 'right' }, 4: { halign: 'right' } },
+    didParseCell: (data) => {
+      if (data.section === 'head' && data.column.index >= 2) data.cell.styles.halign = 'right';
+      if (data.section === 'body' && (data.row.index === 0 || data.row.index === lastIdx)) {
+        data.cell.styles.fontStyle = 'bold';
+        data.cell.styles.fillColor = [238, 241, 248];
+      }
+    },
+    didDrawPage: (data) => { if (data.pageNumber > 1) drawHeader(doc, profile, company, headerOpts, false, false); },
+  });
+
+  y = doc.lastAutoTable.finalY + 8;
+  if (y > pageHeight - 30) { y = startNewPage(doc, profile, company, headerOpts); }
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(10);
+  doc.setTextColor(0);
+  doc.text(`Pending Dues as on ${fmtDate(ledger.end)}: Rs. ${bal(ledger.closing)}`, PAGE_MARGIN, y);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8);
+  doc.text('Debit = invoices raised; Credit = payments received and TDS deducted. Balance is the amount receivable.', PAGE_MARGIN, y + 6);
+
+  drawFooter(doc, profile);
+  return doc;
+}
+
 function buildInvoicePdf(invoice, company, profile) {
   const { jsPDF } = window.jspdf;
   const doc = new jsPDF();
